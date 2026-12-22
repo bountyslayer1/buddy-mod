@@ -1,0 +1,3 @@
+{"schemaVersion":1,"id":"buddy","version":"0.1.0","name":"Buddy Companion",
+"environment":"*","entrypoints":{"main":["buddy.Buddy"]},
+"depends":{"fabricloader":">=0.19.5","minecraft":"26.3","fabric-api":"*"}}
