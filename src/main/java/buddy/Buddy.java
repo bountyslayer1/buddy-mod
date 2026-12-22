@@ -1020,6 +1020,9 @@ class Extras {
             if (data.getProperty("crafted." + name) != null) return;
             data.setProperty("crafted." + name, "yes");
             held.shrink(1);
+            run(server, "effect give " + name + " minecraft:darkness 8");
+            run(server, "execute at " + name + " run particle minecraft:soul ~ ~1 ~ 1 1 1 0.05 80");
+            run(server, "execute at " + name + " run playsound minecraft:entity.wither.spawn hostile " + name);
             spawn(server, name, true);
         }
     }
