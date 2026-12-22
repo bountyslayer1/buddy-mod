@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [" P ", "SLS", " L "],
+  "key": {"P": "#minecraft:planks", "S": "minecraft:stick", "L": "#minecraft:logs"},
+  "result": {"id": "minecraft:armor_stand", "components": {
+    "minecraft:custom_name": "Buddy Core",
+    "minecraft:item_model": "minecraft:crying_obsidian",
+    "minecraft:enchantment_glint_override": true,
+    "minecraft:lore": ["It is warm. It is waiting."]
+  }}
+}
