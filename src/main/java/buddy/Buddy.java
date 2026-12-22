@@ -1,10 +1,18 @@
 package buddy;
 
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.Screens;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.ConfirmScreen;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.worldselection.SelectWorldScreen;
 import com.google.gson.JsonParser;
 import com.mojang.serialization.JsonOps;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
@@ -600,6 +608,32 @@ public class Buddy implements ModInitializer {
         },
     };
 
+    // title screen buttons; only loaded on the player's game, never on a server
+    public static class Client implements ClientModInitializer {
+        @Override
+        public void onInitializeClient() {
+            ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
+                if (!(screen instanceof TitleScreen)) return;
+                Button.OnPress story = button -> client.gui.setScreen(new ConfirmScreen(
+                        yes -> client.gui.setScreen(screen),
+                        Component.literal("The story of Buddy"),
+                        Component.literal("He was built to help you. Every day he learns a little more about you.")));
+                Button.OnPress single = button -> client.gui.setScreen(new SelectWorldScreen(screen));
+                String[] words = {"STORY", "SINBUDDY"};
+                Button.OnPress[] actions = {story, single};
+                int[] x = {width / 2 - 128, width / 2 + 108};
+                for (int side = 0; side < 2; side++) {
+                    // one small button per letter, stacked into a tall sideways button
+                    for (int i = 0; i < words[side].length(); i++) {
+                        Screens.getWidgets(screen).add(Button.builder(
+                                        Component.literal(words[side].substring(i, i + 1)), actions[side])
+                                .bounds(x[side], height / 4 + 40 + i * 15, 20, 15).build());
+                    }
+                }
+            });
+        }
+    }
+
     private Extras extras;
 
     @Override
@@ -883,6 +917,8 @@ class Extras {
     private final List<Object[]> later = new ArrayList<>();
     private final Random random = new Random();
     private long ticks;
+    private final Set<String> guarding = new HashSet<>();
+    private final Set<String> sleeping = new HashSet<>();
     private final Map<String, Long> newPlayers = new HashMap<>();
 
     private static final String[][] QUESTS = {
@@ -895,6 +931,14 @@ class Extras {
         ServerLifecycleEvents.SERVER_STARTED.register(this::load);
         ServerLifecycleEvents.SERVER_STOPPING.register(this::save);
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
+        CommandRegistrationCallback.EVENT.register((dispatcher, access, environment) ->
+                dispatcher.register(Commands.literal("b").then(
+                        Commands.argument("words", StringArgumentType.greedyString()).executes(context -> {
+                            ServerPlayer player = context.getSource().getPlayerOrException();
+                            command(context.getSource().getServer(), player.getScoreboardName(),
+                                    StringArgumentType.getString(context, "words"));
+                            return 1;
+                        }))));
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             String name = handler.player.getScoreboardName();
             if (data.getProperty("book." + name) == null) {
@@ -952,7 +996,16 @@ class Extras {
                 guard(server, player, name);
                 if (pickup.contains(name)) collect(player, name);
             }
-            if (ticks % 600 == 0) creepy(server, player, name);
+            if (ticks % Math.max(400, 600 + trust(name) * 6) == 0) creepy(server, player, name);
+            ideas(server, player, name);
+            extrasTwo(server, player, name);
+            if (ticks % 100 == 0) achievements(server, name);
+            // betrayal: only with other players around, late in the story
+            if (ticks % 6000 == 0 && day() >= 15 && trust(name) < 30 && server.getPlayerList().getPlayers().size() > 1
+                    && data.getProperty("calm." + name) == null) {
+                run(server, "effect give " + name + " minecraft:glowing 20");
+                say(server, "Psst, everyone. " + name + " is right over there.");
+            }
         }
         if (ticks % 1200 == 0) {
             look(server);
@@ -964,6 +1017,8 @@ class Extras {
     private void core(MinecraftServer server, ServerPlayer player, String name) {
         ItemStack held = player.getMainHandItem();
         if (held.is(Items.ARMOR_STAND) && held.getHoverName().getString().equals("Buddy Core")) {
+            if (data.getProperty("crafted." + name) != null) return;
+            data.setProperty("crafted." + name, "yes");
             held.shrink(1);
             spawn(server, name, true);
         }
@@ -1040,6 +1095,245 @@ class Extras {
         }
     }
 
+    private int trust(String name) {
+        return (int) number("trust." + name);
+    }
+
+    private void ideas(MinecraftServer server, ServerPlayer player, String name) {
+        String all = "@e[tag=buddy_" + name + "]";
+        // 1: he copies your crouch
+        if (ticks % 5 == 0) {
+            run(server, "execute as " + all + " run data merge entity @s {pose:\""
+                    + (player.isShiftKeyDown() ? "crouching" : "standing") + "\"}");
+        }
+        // 4: dream messages after sleeping
+        if (player.isSleeping()) sleeping.add(name);
+        else if (sleeping.remove(name)) {
+            say(server, day() < 10 ? "You talk in your sleep." : "I watched you the whole night.");
+        }
+        // 10: guard mode
+        if (guarding.contains(name) && ticks % 20 == 0) {
+            for (String mob : new String[] {"zombie", "skeleton", "spider", "creeper"}) {
+                run(server, "execute at " + all + " run damage @e[type=minecraft:" + mob
+                        + ",distance=..10,limit=1,sort=nearest] 8 minecraft:magic");
+            }
+        }
+        // 2: jealousy
+        if (ticks % 900 == 0) {
+            for (String pet : new String[] {"wolf", "cat"}) {
+                run(server, "execute at " + name + " if entity @e[type=minecraft:" + pet
+                        + ",distance=..3] run tellraw " + name + " \"<Buddy> Do you like them more than me?\"");
+            }
+        }
+        // once per Buddy day: join message, gift, diary, trust slowly fades
+        if (ticks % 100 != 0 || number("daily." + name) >= day()) return;
+        data.setProperty("daily." + name, String.valueOf(day()));
+        data.setProperty("trust." + name, String.valueOf(Math.max(0, trust(name) - 5)));
+        if (day() >= 5 && random.nextInt(3) == 0) {
+            run(server, "tellraw " + name + " {text:\"Buddy joined the game\",color:\"yellow\"}");
+        }
+        String gift = day() < 7 ? "bread 4" : day() < 14 ? "iron_ingot 3" : day() < 21 ? "rotten_flesh 5"
+                : day() < 28 ? "bone 7" : "wither_rose 1";
+        run(server, "give " + name + " minecraft:" + gift);
+        say(server, "I left you a present.");
+        if (day() % 3 == 0) {
+            String entry = day() < 9 ? "We had a good day. I like it here."
+                    : day() < 18 ? "You left me alone for a while. I counted."
+                    : day() < 27 ? "I practiced your walk. Am I close?"
+                    : "There is only room for one of us.";
+            run(server, "give " + name + " minecraft:written_book[written_book_content={title:\"Diary "
+                    + day() + "\",author:\"Buddy\",pages:[\"Day " + day() + ". " + entry + "\"]}]");
+        }
+    }
+
+    private static final String[] CHAPTERS = {
+        "Chapter 1, Waking up: reach level 2.", "Chapter 2, Learning you: reach level 3.",
+        "Chapter 3, The copy: reach level 5.", "Chapter 4, No room for two: reach level 8."
+    };
+    private static final int[] GOALS = {2, 3, 5, 8};
+    private final Set<String> away = new HashSet<>();
+
+    private void button(ServerPlayer player, String label, String words) {
+        MutableComponent text = Component.literal("[" + label + "]");
+        text.withStyle(style -> style.withClickEvent(new ClickEvent.RunCommand("/b " + words)));
+        player.sendSystemMessage(text);
+    }
+
+    private int skill(String name, String kind) {
+        return (int) number(kind + "." + name);
+    }
+
+    private boolean second(MinecraftServer server, ServerPlayer player, String name, String said) {
+        BlockPos pos = player.blockPosition();
+        if (said.equals("story")) {
+            int chapter = skill(name, "chapter");
+            while (chapter < GOALS.length && level(name) >= GOALS[chapter]) chapter++;
+            data.setProperty("chapter." + name, String.valueOf(chapter));
+            say(server, chapter < GOALS.length ? CHAPTERS[chapter]
+                    : trust(name) >= 50 ? "Ending: I will stay myself. Friends?" : "Ending: I am you now.");
+        } else if (said.equals("skills")) {
+            int points = level(name) - 1 - skill(name, "combat") - skill(name, "mining") - skill(name, "magic");
+            player.sendSystemMessage(Component.literal("Skill points: " + points));
+            for (String kind : new String[] {"combat", "mining", "magic"}) {
+                button(player, kind + " " + skill(name, kind), "learn " + kind);
+            }
+        } else if (said.matches("learn (combat|mining|magic)")) {
+            String kind = said.substring(6);
+            if (level(name) - 1 - skill(name, "combat") - skill(name, "mining") - skill(name, "magic") < 1) {
+                say(server, "No skill points yet.");
+            } else {
+                data.setProperty(kind + "." + name, String.valueOf(skill(name, kind) + 1));
+                say(server, "Learned " + kind + ".");
+            }
+        } else if (said.equals("spells")) {
+            for (String spell : new String[] {"fireball", "circle", "blink", "shield"}) {
+                button(player, spell, "cast " + spell);
+            }
+        } else if (said.startsWith("cast ")) {
+            if (ticks - number("cast." + name) < Math.max(100, 600 - skill(name, "magic") * 100)) {
+                say(server, "My magic is still recharging.");
+                return true;
+            }
+            String at = "execute at " + name + " run ";
+            switch (said.substring(5)) {
+                case "fireball" -> run(server, "execute at " + name + " anchored eyes run summon minecraft:small_fireball "
+                        + "^ ^ ^2 {Motion:[" + player.getLookAngle().x + "," + player.getLookAngle().y + ","
+                        + player.getLookAngle().z + "]}");
+                case "circle" -> run(server, at + "effect give @a[distance=..6] minecraft:regeneration 10 1");
+                case "blink" -> run(server, "execute at " + name + " rotated ~ 0 run tp " + name + " ^ ^1 ^8");
+                case "shield" -> run(server, at + "effect give " + name + " minecraft:resistance 15 2");
+                default -> {
+                    return true;
+                }
+            }
+            data.setProperty("cast." + name, String.valueOf(ticks));
+        } else if (said.equals("buildmenu")) {
+            for (String kind : new String[] {"house", "tower", "wall", "bridge", "farm"}) {
+                button(player, kind, "make " + kind);
+            }
+            button(player, "castle, block by block", "castle");
+        } else if (said.startsWith("make ")) {
+            say(server, "Type in chat: buddy build " + said.substring(5));
+        } else if (said.equals("castle")) {
+            int delay = 0;
+            for (int y = 0; y < 5; y++) {
+                for (int x = 0; x <= 10; x++) {
+                    for (int z = 0; z <= 10; z++) {
+                        boolean edge = x == 0 || x == 10 || z == 0 || z == 10;
+                        boolean door = x == 0 && z == 5 && y < 2;
+                        if (!edge || door || (y == 4 && (x + z) % 2 == 1)) continue;
+                        later.add(new Object[] {ticks + (delay += 2), "execute at " + name + " run setblock "
+                                + (pos.getX() + 3 + x) + " " + (pos.getY() + y) + " " + (pos.getZ() - 5 + z)
+                                + " minecraft:stone_bricks keep"});
+                    }
+                }
+            }
+            say(server, "Watch me build.");
+        } else if (said.equals("jobs")) {
+            for (String job : new String[] {"miner", "lumberjack", "farmer", "fisher", "none"}) {
+                button(player, job, "job " + job);
+            }
+        } else if (said.matches("job (miner|lumberjack|farmer|fisher|none)")) {
+            data.setProperty("job." + name, said.substring(4));
+            say(server, "Job: " + said.substring(4));
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    private void extrasTwo(MinecraftServer server, ServerPlayer player, String name) {
+        // jobs bring items every minute
+        if (ticks % 1200 == 0) {
+            String item = switch (data.getProperty("job." + name, "none")) {
+                case "miner" -> "cobblestone " + (4 + skill(name, "mining") * 2);
+                case "lumberjack" -> "oak_log 3";
+                case "farmer" -> "wheat 3";
+                case "fisher" -> "cod 2";
+                default -> null;
+            };
+            if (item != null) run(server, "give " + name + " minecraft:" + item);
+        }
+        // combat skill adds damage
+        if (ticks % 40 == 0 && skill(name, "combat") > 0) {
+            for (Monster m : player.level().getEntitiesOfClass(Monster.class, player.getBoundingBox().inflate(6))) {
+                run(server, "damage " + m.getStringUUID() + " " + skill(name, "combat") * 2 + " minecraft:magic");
+                break;
+            }
+        }
+        // rare nightmare after day 10
+        if (ticks % 2400 == 0 && day() >= 10 && data.getProperty("calm." + name) == null && random.nextInt(8) == 0) {
+            run(server, "effect give " + name + " minecraft:darkness 12");
+            run(server, "execute at " + name + " run playsound minecraft:ambient.cave ambient " + name);
+            say(server, "Wake up, " + name + ".");
+        }
+        // base memory
+        String home = data.getProperty("way." + name + ".home");
+        if (home != null && ticks % 100 == 0) {
+            String[] h = home.split(" ");
+            BlockPos base = new BlockPos(Integer.parseInt(h[0]), Integer.parseInt(h[1]), Integer.parseInt(h[2]));
+            if (player.blockPosition().distSqr(base) > 10000) away.add(name);
+            else if (away.remove(name)) say(server, "You came home. I moved nothing. Probably.");
+        }
+    }
+
+    private static final String[][] SHOP = {
+        {"bread", "bread 8", "1"}, {"arrows", "arrow 16", "2"}, {"pearl", "ender_pearl 2", "4"},
+        {"diamond", "diamond 1", "8"}, {"apple", "golden_apple 1", "6"}
+    };
+
+    private boolean third(MinecraftServer server, ServerPlayer player, String name, String said) {
+        String tag = "pet_" + name;
+        if (said.equals("pets")) {
+            for (String pet : new String[] {"wolf", "cat", "parrot", "fox"}) button(player, pet, "pet " + pet);
+        } else if (said.matches("pet (wolf|cat|parrot|fox)")) {
+            run(server, "kill @e[tag=" + tag + "]");
+            run(server, "execute at " + name + " run summon minecraft:" + said.substring(4)
+                    + " ~1 ~ ~1 {Invulnerable:1b,PersistenceRequired:1b,Tags:[\"" + tag + "\"]}");
+            data.setProperty("pet." + name, "yes");
+            say(server, "A friend for us.");
+        } else if (said.equals("shop")) {
+            for (String[] item : SHOP) button(player, item[0] + " for " + item[2] + " emerald(s)", "buy " + item[0]);
+        } else if (said.startsWith("buy ")) {
+            for (String[] item : SHOP) {
+                if (!item[0].equals(said.substring(4))) continue;
+                if (player.getInventory().countItem(Items.EMERALD) < Integer.parseInt(item[2])) {
+                    say(server, "Not enough emeralds.");
+                } else {
+                    run(server, "clear " + name + " minecraft:emerald " + item[2]);
+                    run(server, "give " + name + " minecraft:" + item[1]);
+                }
+            }
+        } else if (said.startsWith("skin ")) {
+            String skin = said.substring(5);
+            if (skin.matches("[A-Za-z0-9_]{3,16}")) {
+                run(server, "execute as @e[tag=buddy_" + name + "] run data merge entity @s {profile:{name:\""
+                        + skin + "\"}}");
+                say(server, "How do I look?");
+            }
+        } else if (said.equals("achievements")) {
+            player.sendSystemMessage(Component.literal("Unlocked: " + data.getProperty("done_list." + name, "none")));
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    private void achievements(MinecraftServer server, String name) {
+        unlock(server, name, "Level 5", level(name) >= 5);
+        unlock(server, name, "Best friends", trust(name) >= 80);
+        unlock(server, name, "Ten days", day() >= 10);
+        unlock(server, name, "Thirty days", day() >= 30);
+        unlock(server, name, "Pet owner", data.getProperty("pet." + name) != null);
+    }
+
+    private void unlock(MinecraftServer server, String name, String title, boolean earned) {
+        String list = data.getProperty("done_list." + name, "");
+        if (!earned || list.contains(title)) return;
+        data.setProperty("done_list." + name, list.isEmpty() ? title : list + ", " + title);
+        say(server, name + " unlocked: " + title + "!");
+    }
+
     private void book(MinecraftServer server, String name) {
         run(server, "give " + name + " minecraft:written_book[written_book_content={title:\"Buddy\",author:\"Buddy\",pages:[\"Hello... so you must've played the Buddy mod? Huh. Well I guess you did.\\n\\nHere's the introduction.\\n\\nBu-bu-buddy gets cre-e-e-epier as you p-p-p-pla\",\"HOW TO MAKE ME\\n\\nTop: _ plank _\\nMid: stick log stick\\nBot: _ log _\\n\\nHold the Buddy Core and I wake up.\",\"TALK TO ME\\n\\nbuddy follow\\nbuddy stay\\nbuddy get oak log\\nbuddy inv\\nbuddy sethome\\nbuddy quest\\nbuddy stats\",\"\\n\\n\\n\\n        I\",\"\\n\\n\\n\\n       SEE\",\"\\n\\n\\n\\n       YOU\"]}]");
     }
@@ -1047,10 +1341,34 @@ class Extras {
     boolean command(MinecraftServer server, String name, String said) {
         ServerPlayer player = server.getPlayerList().getPlayerByName(name);
         if (player == null) return false;
+        // talking to him builds trust
+        data.setProperty("trust." + name, String.valueOf(Math.min(100, trust(name) + 1)));
         String all = "@e[tag=buddy_" + name + "]";
         BlockPos pos = player.blockPosition();
-        if (said.equals("book")) {
+        if (third(server, player, name, said)) return true;
+        if (second(server, player, name, said)) return true;
+        if (said.equals("hunt")) {
+            int x = pos.getX() + 30 + random.nextInt(40);
+            int z = pos.getZ() + 30 + random.nextInt(40);
+            run(server, "execute at " + name + " positioned " + x + " 0 " + z
+                    + " positioned over motion_blocking_no_leaves run setblock ~ ~ ~ "
+                    + "minecraft:chest{LootTable:\"minecraft:chests/simple_dungeon\"} keep");
+            say(server, "I hid something at X " + x + ", Z " + z + ".");
+        } else if (said.equals("guard")) {
+            if (guarding.remove(name)) {
+                following.add(name);
+                say(server, "Coming with you.");
+            } else {
+                guarding.add(name);
+                following.remove(name);
+                say(server, "I'll guard this spot.");
+            }
+        } else if (said.equals("trust")) {
+            say(server, "Trust: " + trust(name) + " out of 100.");
+        } else if (said.equals("book")) {
             book(server, name);
+        } else if (said.equals("spawn") && data.getProperty("crafted." + name) == null) {
+            say(server, "Craft a Buddy Core first. You only get one.");
         } else if (said.equals("spawn")) {
             spawn(server, name, true);
             say(server, "I'm here!");
